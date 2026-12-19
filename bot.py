@@ -23,7 +23,8 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 
 KEY_FILE = "serviceAccountKey.json"
-VERSION = "2.0"
+VERSION = "2.1"
+HOWTO_URL = "https://t.imem.me/mmjhbvj/16?inv=yzNCuOaeVLmp9QWj"  # "ভিডিও দেখার নিয়ম" বাটনের লিংক (Settings এ howtoUrl থাকলে সেটা)
 
 
 def load_credentials():
@@ -334,6 +335,8 @@ def on_message(m):
     st = settings()
     parts = text.split()
     payload = (parts[1] if len(parts) > 1 else "").strip()
+    if payload.startswith("video_"):
+        return send_video_card(chat["id"], payload[6:], st)
     if not existed and re.match(r"^[A-Za-z0-9]{10,40}$", payload) and float(st.get("refReward") or 0) > 0:
         try:
             ru = db.collection("users").document(payload).get()
@@ -450,9 +453,8 @@ def video_recipients():
     return sorted(ids)
 
 
-def process_video_job(snap):
-    ref, job = snap.reference, snap.to_dict() or {}
-    st, vid, name = settings(), job.get("vid", ""), job.get("name", "")
+def video_markup(vid, st, howto=None):
+    """ভিডিও কার্ডের বাটন: ১) Watch Full Video (অ্যাপে ওই ভিডিও) ২) ভিডিও দেখার নিয়ম"""
     app_url = str(st.get("appUrl") or "")
     if app_url.startswith("https://"):
         first = {"text": "🎥 Watch Full Video", "web_app": {"url": "%s%svideo=%s" % (app_url, "&" if "?" in app_url else "?", vid)}}
@@ -460,8 +462,32 @@ def process_video_job(snap):
         first = {"text": "🎥 Watch Full Video", "url": "https://t.me/%s?startapp=video_%s" % (CFG["uname"], vid)}
     else:
         first = None
-    rows = ([[first]] if first else []) + [[{"text": "💡 ভিডিও দেখার নিয়ম", "url": job.get("howto", "")}]]
-    markup, caption = {"inline_keyboard": rows}, "<b>%s</b>" % esc(name)
+    link = howto or st.get("howtoUrl") or HOWTO_URL
+    return {"inline_keyboard": ([[first]] if first else []) + [[{"text": "💡 ভিডিও দেখার নিয়ম", "url": link}]]}
+
+
+def send_video_card(chat_id, raw_id, st):
+    """শেয়ার করা লিংক (t.me/বট?start=video_ID) খুললে ওই ভিডিওর কার্ড (ছবি + টাইটেল + বাটন) পাঠায়।"""
+    vid = re.sub(r"[^A-Za-z0-9_-]", "", raw_id)[:60]
+    doc = None
+    for cand in (vid, "-" + vid):
+        d = db.collection("vipVideos").document(cand).get()
+        if d.exists:
+            doc, vid = d.to_dict() or {}, cand
+            break
+    if not doc or doc.get("active") is False:
+        return tg_try("sendMessage", dict({"chat_id": chat_id, "text": "😔 ভিডিওটি আর পাওয়া যাচ্ছে না। অ্যাপ খুলে অন্য ভিডিও দেখুন।"}, **app_kb(st)))
+    name, markup = str(doc.get("name") or "Video"), video_markup(vid.lstrip("-"), st)
+    ok, res = tg("sendPhoto", {"chat_id": chat_id, "photo": doc.get("image_url", ""), "caption": "<b>%s</b>" % esc(name),
+                               "parse_mode": "HTML", "reply_markup": markup})
+    if not ok:
+        tg_try("sendMessage", {"chat_id": chat_id, "text": "🎬 " + name, "reply_markup": markup})
+
+
+def process_video_job(snap):
+    ref, job = snap.reference, snap.to_dict() or {}
+    st, vid, name = settings(), job.get("vid", ""), job.get("name", "")
+    markup, caption = video_markup(vid, st, job.get("howto")), "<b>%s</b>" % esc(name)
     ids = video_recipients()
     ref.update({"status": "sending", "total": len(ids), "sent": 0, "failed": 0})
     delete_at = now_ms() + int(float(job.get("ttlHours") or 12) * 3600 * 1000)
