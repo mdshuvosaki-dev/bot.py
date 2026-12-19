@@ -24,7 +24,7 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 
 KEY_FILE = "serviceAccountKey.json"
-VERSION = "2.3"
+VERSION = "2.4"
 HOWTO_URL = "https://t.imem.me/mmjhbvj/16?inv=yzNCuOaeVLmp9QWj"  # "ভিডিও দেখার নিয়ম" বাটনের লিংক (Settings এ howtoUrl থাকলে সেটা)
 
 
@@ -633,6 +633,37 @@ def leaderboard_loop():
         STOP.wait(max(wait, 60))
 
 
+LIKES_EVERY = 900  # সেকেন্ড (লাইক-সংখ্যা বদলালে তবেই নতুন করে গোনে)
+
+
+def publish_like_counts(last_total):
+    """ভিডিওর লাইক সংখ্যা এক ডকুমেন্টে (settings/vipLikes) — অ্যাপ পুরো লাইক-কালেকশন না পড়ে এটাই পড়ে।"""
+    total = db.collection("vipVideoLikes").count().get()[0][0].value  # খুব সস্তা
+    if total == last_total:
+        return total
+    counts = {}
+    for v in db.collection("vipVideos").stream():
+        n = db.collection("vipVideoLikes").where("videoId", "==", v.id).count().get()[0][0].value
+        if n:
+            counts[v.id] = n
+    db.collection("settings").document("vipLikes").set({"counts": counts, "total": total, "ts": firestore.SERVER_TIMESTAMP})
+    log("❤️ ভিডিও লাইক কাউন্ট আপডেট: %d টি ভিডিও, মোট %d লাইক" % (len(counts), total))
+    return total
+
+
+def likes_loop():
+    last = None
+    while not STOP.is_set():
+        try:
+            last = publish_like_counts(last)
+        except Exception as e:
+            if is_quota(e):
+                quota_pause("likes", e)
+                continue
+            log("likes ত্রুটি:", str(e)[:120])
+        STOP.wait(LIKES_EVERY)
+
+
 # ───────────────────────────── Firestore listeners ─────────────────────────────
 def is_quota(e):
     t = str(e)
@@ -761,7 +792,7 @@ if __name__ == "__main__":
     tg("deleteWebhook", {"drop_pending_updates": False})
     # অ্যাডমিন পেজকে জানানো: বট এখন পাইথনে চলছে, পেজ যেন নিজের বট না চালায়
     db.collection("private").document("bot").set({"pyMode": True}, merge=True)
-    for fn in (heartbeat_loop, leaderboard_loop, video_loop):
+    for fn in (heartbeat_loop, leaderboard_loop, video_loop, likes_loop):
         threading.Thread(target=fn, daemon=True).start()
     listeners = start_listeners()
     try:
