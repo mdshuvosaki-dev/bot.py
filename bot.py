@@ -14,7 +14,8 @@ bot.py ও video_worker.py দুটোর জায়গায় শুধু
 চালানো:  pip install firebase-admin requests
          python3 tech_bot.py          (serviceAccountKey.json এই ফাইলের পাশে থাকবে)
 """
-import os, re, time, hmac, hashlib, socket, threading, json, traceback, base64
+import os, re, time, hmac, hashlib, socket, threading, json, traceback, base64, signal
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl
@@ -23,7 +24,7 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 
 KEY_FILE = "serviceAccountKey.json"
-VERSION = "2.1"
+VERSION = "2.2"
 HOWTO_URL = "https://t.imem.me/mmjhbvj/16?inv=yzNCuOaeVLmp9QWj"  # "ভিডিও দেখার নিয়ম" বাটনের লিংক (Settings এ howtoUrl থাকলে সেটা)
 
 
@@ -609,6 +610,40 @@ def start_listeners():
     ]
 
 
+# ───────────────────────────── Render: পোর্ট ও বন্ধ হওয়ার সংকেত ─────────────────────────────
+def start_health_server():
+    """Render এর Web Service পোর্ট খোঁজে। PORT থাকলে ছোট একটা সার্ভার খুলে "ok" উত্তর দেয় (UptimeRobot দিয়েও পিং করা যায়)।"""
+    port = int(os.environ.get("PORT", "0") or 0)
+    if not port:
+        return
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    threading.Thread(target=lambda: HTTPServer(("0.0.0.0", port), H).serve_forever(), daemon=True).start()
+    log("🌐 পোর্ট %d খোলা (Render এর জন্য)" % port)
+
+
+def on_sigterm(*_):
+    """নতুন ডিপ্লয়ের সময় Render পুরনো বটকে বন্ধ করতে বলে; দ্রুত বেরিয়ে গেলে নতুনটা '409 অন্য কোথাও বট চলছে' পায় না।"""
+    STOP.set()
+    try:
+        db.collection("private").document("botStatus").set({"state": "stopped"}, merge=True)
+    except Exception:
+        pass
+    os._exit(0)
+
+
 # ───────────────────────────── মূল লুপ (getUpdates) ─────────────────────────────
 def poll_loop():
     off_ref = db.collection("private").document("pyOffset")
@@ -643,6 +678,8 @@ def poll_loop():
 
 
 if __name__ == "__main__":
+    start_health_server()
+    signal.signal(signal.SIGTERM, on_sigterm)
     c = load_cfg()
     if not CFG["token"]:
         raise SystemExit("❌ Bot Token নেই — অ্যাডমিন প্যানেল → Settings → Telegram Bot এ দিন")
