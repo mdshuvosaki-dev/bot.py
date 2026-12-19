@@ -14,7 +14,7 @@ bot.py ও video_worker.py দুটোর জায়গায় শুধু
 চালানো:  pip install firebase-admin requests
          python3 tech_bot.py          (serviceAccountKey.json এই ফাইলের পাশে থাকবে)
 """
-import re, time, hmac, hashlib, socket, threading, json, traceback
+import os, re, time, hmac, hashlib, socket, threading, json, traceback, base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl
@@ -25,7 +25,27 @@ from firebase_admin import credentials, firestore
 KEY_FILE = "serviceAccountKey.json"
 VERSION = "2.0"
 
-firebase_admin.initialize_app(credentials.Certificate(KEY_FILE))
+
+def load_credentials():
+    """Firebase কী নেওয়ার ক্রম: ১) Render Environment ভ্যারিয়েবল FIREBASE_SERVICE_ACCOUNT (পুরো JSON, বা base64)
+    ২) Render Secret File (/etc/secrets/serviceAccountKey.json) ৩) এই ফোল্ডারের serviceAccountKey.json"""
+    raw = os.environ.get("FIREBASE_SERVICE_ACCOUNT", "").strip()
+    if raw:
+        if not raw.startswith("{"):
+            raw = base64.b64decode(raw).decode("utf-8")
+        info = json.loads(raw)
+        if "\\n" in info.get("private_key", ""):
+            info["private_key"] = info["private_key"].replace("\\n", "\n")
+        print("🔑 Firebase কী: Environment ভ্যারিয়েবল থেকে (project: %s)" % info.get("project_id"), flush=True)
+        return credentials.Certificate(info)
+    for path in ("/etc/secrets/serviceAccountKey.json", KEY_FILE):
+        if os.path.exists(path):
+            print("🔑 Firebase কী: ফাইল থেকে (%s)" % path, flush=True)
+            return credentials.Certificate(path)
+    raise SystemExit("❌ Firebase কী পাওয়া যায়নি — Render এ FIREBASE_SERVICE_ACCOUNT ভ্যারিয়েবল দিন")
+
+
+firebase_admin.initialize_app(load_credentials())
 db = firestore.client()
 POOL = ThreadPoolExecutor(max_workers=6)
 
