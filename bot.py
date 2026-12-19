@@ -24,7 +24,7 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 
 KEY_FILE = "serviceAccountKey.json"
-VERSION = "2.2"
+VERSION = "2.3"
 HOWTO_URL = "https://t.imem.me/mmjhbvj/16?inv=yzNCuOaeVLmp9QWj"  # "ভিডিও দেখার নিয়ম" বাটনের লিংক (Settings এ howtoUrl থাকলে সেটা)
 
 
@@ -408,27 +408,62 @@ def handle_link_req(snap):
 
 
 # ───────────────────────────── লিডারবোর্ড ─────────────────────────────
-def publish_leaderboard():
-    def rows_of(c):
-        return [dict(d.to_dict() or {}, id=d.id) for d in db.collection(c).stream()]
+LB_REWARD = (("taskDone", "reward"), ("adViews", "reward"), ("bonuses", "reward"), ("promoUse", "reward"),
+             ("gameWins", "reward"), ("refBonuses", "amount"), ("adjustments", "amount"))
+
+
+def lb_balances_agg(uids):
+    """প্রতি ইউজারের ব্যালেন্স Firestore এর sum() দিয়ে — পুরো ডাটা না পড়ে (খরচ অনেক কম)।"""
+    def one(uid):
+        tot = 0.0
+        for c, f in LB_REWARD:
+            v = db.collection(c).where("uid", "==", uid).sum(f, alias="s").get()[0][0].value
+            tot += float(v or 0)
+        w = db.collection("withdrawals")
+        all_w = w.where("uid", "==", uid).sum("amount", alias="s").get()[0][0].value
+        rej = w.where("uid", "==", uid).where("status", "==", "rejected").sum("amount", alias="s").get()[0][0].value
+        return uid, tot - (float(all_w or 0) - float(rej or 0))
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return dict(ex.map(one, uids))
+
+
+def lb_balances_scan():
     bal = {}
+
+    def rows_of(c):
+        return [d.to_dict() or {} for d in db.collection(c).stream()]
 
     def add(lst, f):
         for x in lst:
             if x.get("uid"):
                 bal[x["uid"]] = bal.get(x["uid"], 0) + float(x.get(f) or 0)
-    for c in ("taskDone", "adViews", "bonuses", "promoUse", "gameWins"):
+    for c, f in LB_REWARD:
         try:
-            add(rows_of(c), "reward")
-        except Exception:
-            pass
-    for c in ("refBonuses", "adjustments"):
-        add(rows_of(c), "amount")
+            add(rows_of(c), f)
+        except Exception as e:
+            if is_quota(e):
+                raise
     for w in rows_of("withdrawals"):
         if w.get("uid") and w.get("status") != "rejected":
             bal[w["uid"]] = bal.get(w["uid"], 0) - float(w.get("amount") or 0)
+    return bal
+
+
+def publish_leaderboard():
+    users = [dict(d.to_dict() or {}, id=d.id) for d in db.collection("users").stream()]
+    bal, mode = None, "scan"
+    try:  # কোন উপায়ে কম রিড লাগবে সেটা সংখ্যা গুনে ঠিক করে (count() খুব সস্তা)
+        total = sum(db.collection(c).count().get()[0][0].value for c, _ in LB_REWARD + (("withdrawals", ""),))
+        if len(users) * 9 < total:
+            bal, mode = lb_balances_agg([u["id"] for u in users]), "sum"
+    except Exception as e:
+        if is_quota(e):
+            raise
+        log("ℹ sum() ব্যবহার করা গেল না, পুরো স্ক্যানে যাচ্ছি:", str(e)[:100])
+    if bal is None:
+        bal = lb_balances_scan()
     rows = []
-    for u in rows_of("users"):
+    for u in users:
         if u.get("banned"):
             continue
         v = round(bal.get(u["id"], 0) * 100) / 100
@@ -438,7 +473,7 @@ def publish_leaderboard():
                          "p": ph if re.match(r"^https://[^\s\"'<>]{3,300}$", ph) else ""})
     rows.sort(key=lambda r: -r["amount"])
     db.collection("leaderboard").document("top").set({"rows": rows[:50], "total": len(rows), "ts": firestore.SERVER_TIMESTAMP})
-    log("🏆 Leaderboard:", len(rows), "জন")
+    log("🏆 Leaderboard: %d জন (%s)" % (len(rows), "কম-রিড sum()" if mode == "sum" else "স্ক্যান"))
 
 
 # ───────────────────────────── ভিডিও নোটিফিকেশন + অটো-ডিলেট ─────────────────────────────
@@ -516,6 +551,18 @@ def process_video_job(snap):
     log("🎬 '%s' → পাঠানো %d, ব্যর্থ %d" % (name, sent, failed))
 
 
+def run_video_job(ref):
+    @firestore.transactional
+    def take(tx):
+        d = ref.get(transaction=tx)
+        if not d.exists or (d.to_dict() or {}).get("status") != "queued":
+            return False
+        tx.update(ref, {"status": "sending"})
+        return True
+    if take(db.transaction()):
+        process_video_job(ref.get())
+
+
 def claim_video_job():
     for s in db.collection("videoJobs").where("status", "==", "queued").limit(5).stream():
         @firestore.transactional
@@ -541,19 +588,16 @@ def sweep_deletes():
 
 
 def video_loop():
-    last_clean = 0
+    """ডিলেট-সুইপ ১০ মিনিটে একবার (খালি কোয়েরির খরচ ১ রিড)। ভিডিও কাজ এখন লিসেনারে — পোলিং নেই।"""
     while not STOP.is_set():
         try:
-            job = claim_video_job()
-            if job:
-                process_video_job(job)
-                continue
-            if time.time() - last_clean > 300:
-                sweep_deletes()
-                last_clean = time.time()
+            sweep_deletes()
         except Exception as e:
-            log("video ত্রুটি:", e)
-        STOP.wait(10)
+            if is_quota(e):
+                quota_pause("sweep", e)
+                continue
+            log("sweep ত্রুটি:", str(e)[:120])
+        STOP.wait(600)
 
 
 # ───────────────────────────── heartbeat / লিডারবোর্ড লুপ ─────────────────────────────
@@ -563,28 +607,50 @@ def heartbeat_loop():
         try:
             db.collection("private").document("botStatus").set(
                 {"ts": firestore.SERVER_TIMESTAMP, "state": "running", "engine": "bot.py", "version": VERSION, "host": host}, merge=True)
-            db.collection("private").document("videoWorker").set({"ts": firestore.SERVER_TIMESTAMP}, merge=True)
         except Exception as e:
-            log("heartbeat ত্রুটি:", e)
-        STOP.wait(30)
+            log("heartbeat ত্রুটি:", str(e)[:120])
+        STOP.wait(45)
+
+
+LB_EVERY = 3 * 3600  # কত সেকেন্ড পরপর লিডারবোর্ড (পুরো ডাটা পড়তে হয় তাই বেশি খরচ)
 
 
 def leaderboard_loop():
     while not STOP.is_set():
+        wait = LB_EVERY
         try:
-            publish_leaderboard()
+            last = ts_ms((db.collection("leaderboard").document("top").get().to_dict() or {}).get("ts"))
+            age = (now_ms() - last) / 1000 if last else 1e9
+            if age >= LB_EVERY - 60:  # রিস্টার্টে অকারণে আবার হিসাব করে না
+                publish_leaderboard()
+            else:
+                wait = LB_EVERY - age
         except Exception as e:
-            log("leaderboard ত্রুটি:", e)
-        STOP.wait(900)
+            if is_quota(e):
+                quota_pause("leaderboard", e)
+                continue
+            log("leaderboard ত্রুটি:", str(e)[:120])
+        STOP.wait(max(wait, 60))
 
 
 # ───────────────────────────── Firestore listeners ─────────────────────────────
+def is_quota(e):
+    t = str(e)
+    return "Quota exceeded" in t or "ResourceExhausted" in t or "429" in t and "uota" in t
+
+
+def quota_pause(where, e):
+    """Firebase এর দৈনিক সীমা শেষ হলে বারবার চেষ্টা না করে ১৫ মিনিট থামে (নইলে সীমা আরও আটকে থাকে)।"""
+    log("⏸ Firebase কোটা শেষ (%s) — ১৫ মিনিট অপেক্ষা" % where)
+    STOP.wait(900)
+
+
 def safe(fn):
     def run(*a):
         try:
             fn(*a)
-        except Exception:
-            log("❌", fn.__name__, traceback.format_exc().splitlines()[-1])
+        except Exception as e:
+            log("❌", fn.__name__, ("Firebase কোটা শেষ" if is_quota(e) else traceback.format_exc().splitlines()[-1]))
     return run
 
 
@@ -603,7 +669,12 @@ def start_listeners():
         for c in changes:
             if c.type.name != "REMOVED":
                 POOL.submit(safe(handle_link_req), c.document)
+    def on_video_jobs(_s, changes, _t):
+        for c in changes:
+            if c.type.name != "REMOVED" and (c.document.to_dict() or {}).get("status") == "queued":
+                POOL.submit(safe(run_video_job), c.document.reference)
     return [
+        db.collection("videoJobs").where("status", "==", "queued").on_snapshot(on_video_jobs),
         db.collection("withdrawals").order_by("ts", direction=firestore.Query.DESCENDING).limit(150).on_snapshot(on_wd),
         db.collection("pings").on_snapshot(on_pings),
         db.collection("tgReq").on_snapshot(on_link),
