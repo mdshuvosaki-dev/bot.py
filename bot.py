@@ -634,6 +634,7 @@ def leaderboard_loop():
 
 
 LIKES_EVERY = 900  # সেকেন্ড (লাইক-সংখ্যা বদলালে তবেই নতুন করে গোনে)
+LIKES_ON = False     # অ্যাপে লাইক বন্ধ থাকলে False (রিড বাঁচে)। লাইক আবার চালু করলে True করুন
 
 
 def publish_like_counts(last_total):
@@ -652,6 +653,8 @@ def publish_like_counts(last_total):
 
 
 def likes_loop():
+    if not LIKES_ON:
+        return
     last = None
     while not STOP.is_set():
         try:
