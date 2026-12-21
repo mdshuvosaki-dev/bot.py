@@ -24,7 +24,7 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 
 KEY_FILE = "serviceAccountKey.json"
-VERSION = "2.4"
+VERSION = "2.5"
 HOWTO_URL = "https://t.imem.me/mmjhbvj/16?inv=yzNCuOaeVLmp9QWj"  # "ভিডিও দেখার নিয়ম" বাটনের লিংক (Settings এ howtoUrl থাকলে সেটা)
 
 
@@ -667,6 +667,112 @@ def likes_loop():
         STOP.wait(LIKES_EVERY)
 
 
+# ───────────────────────────── ভিডিও তালিকা → GitHub Pages এর videos.json ─────────────────────────────
+GH_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+GH_REPO = os.environ.get("GITHUB_REPO", "").strip()          # যেমন: myname/myapp  (যেখানে index.html আছে)
+GH_BRANCH = os.environ.get("GITHUB_BRANCH", "main").strip()
+GH_DIR = os.environ.get("GITHUB_DIR", "").strip().strip("/")  # index.html যে ফোল্ডারে (রুটে হলে খালি)
+GH_FILE = (GH_DIR + "/" if GH_DIR else "") + "videos.json"
+VJ = {"data": {}, "sig": {}, "fast": False, "slow": False, "last": 0.0, "ready": False}
+VJ_LOCK = threading.Lock()
+VJ_FAST_GAP = 120    # নতুন/বদলানো ভিডিও: সর্বোচ্চ ২ মিনিটে একবার কমিট (GitHub Pages এর বিল্ড সীমার জন্য)
+VJ_SLOW_GAP = 1800   # শুধু view_count বদলালে: ৩০ মিনিটে একবার
+
+
+def vj_clean(v):
+    out = {}
+    for k, x in v.items():
+        if k == "download_link":   # লিংক প্রকাশ্য ফাইলে যাবে না; অ্যাপ ভিডিও খোলার সময় আলাদা এনে নেয়
+            continue
+        out[k] = ts_ms(x) if hasattr(x, "timestamp") else x
+    return out
+
+
+def vj_payload():
+    with VJ_LOCK:
+        items = [dict(vj_clean(d), id=i) for i, d in VJ["data"].items() if d.get("active") is not False]
+    items.sort(key=lambda x: -(ts_ms(x.get("ts")) or 0))
+    return json.dumps({"v": items}, ensure_ascii=False, separators=(",", ":"), default=str, sort_keys=True), len(items)
+
+
+def gh_headers():
+    return {"Authorization": "Bearer " + GH_TOKEN, "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+
+
+def vj_push(text, n):
+    url = "https://api.github.com/repos/%s/contents/%s" % (GH_REPO, GH_FILE)
+    for attempt in range(2):
+        sha, existing = None, None
+        r = requests.get(url, headers=gh_headers(), params={"ref": GH_BRANCH}, timeout=30)
+        if r.status_code == 200:
+            j = r.json()
+            sha = j.get("sha")
+            try:
+                existing = base64.b64decode(j.get("content", "")).decode("utf-8")
+            except Exception:
+                existing = None
+        elif r.status_code != 404:
+            raise RuntimeError("GitHub GET %s: %s" % (r.status_code, r.text[:150]))
+        if existing == text:
+            return False  # কোনো বদল নেই — অকারণে কমিট করে না
+        body = {"message": "videos.json update (%d videos)" % n, "branch": GH_BRANCH,
+                "content": base64.b64encode(text.encode("utf-8")).decode()}
+        if sha:
+            body["sha"] = sha
+        r = requests.put(url, headers=gh_headers(), json=body, timeout=60)
+        if r.status_code in (200, 201):
+            return True
+        if r.status_code in (409, 422) and attempt == 0:
+            continue
+        raise RuntimeError("GitHub PUT %s: %s" % (r.status_code, r.text[:200]))
+    return False
+
+
+def on_videos(_s, changes, _t):
+    with VJ_LOCK:
+        for c in changes:
+            i = c.document.id
+            if c.type.name == "REMOVED":
+                VJ["data"].pop(i, None)
+                VJ["sig"].pop(i, None)
+                VJ["fast"] = True
+                continue
+            d = c.document.to_dict() or {}
+            sig = json.dumps({k: (ts_ms(x) if hasattr(x, "timestamp") else x) for k, x in d.items() if k != "view_count"},
+                             sort_keys=True, default=str)
+            if VJ["sig"].get(i) != sig:
+                VJ["fast"] = True
+            elif VJ["data"].get(i, {}).get("view_count") != d.get("view_count"):
+                VJ["slow"] = True
+            VJ["data"][i], VJ["sig"][i] = d, sig
+        if not VJ["ready"]:
+            VJ["ready"], VJ["fast"] = True, True   # শুরুতে একবার মিলিয়ে নেয়
+
+
+def videos_json_loop():
+    if not (GH_TOKEN and GH_REPO):
+        log("ℹ GITHUB_TOKEN / GITHUB_REPO দেওয়া নেই — ভিডিও তালিকা Firestore থেকেই যাবে (খরচ বেশি)")
+        return
+    log("📦 videos.json → GitHub:", GH_REPO, "/", GH_FILE, "(%s)" % GH_BRANCH)
+    while not STOP.is_set():
+        try:
+            with VJ_LOCK:
+                now = time.time()
+                go = VJ["ready"] and ((VJ["fast"] and now - VJ["last"] >= VJ_FAST_GAP) or (VJ["slow"] and now - VJ["last"] >= VJ_SLOW_GAP))
+                if go:
+                    VJ["fast"] = VJ["slow"] = False
+                    VJ["last"] = now
+            if go:
+                text, n = vj_payload()
+                if vj_push(text, n):
+                    log("📦 videos.json আপডেট হয়েছে (%d টি ভিডিও)" % n)
+        except Exception as e:
+            log("⚠ videos.json ত্রুটি:", str(e)[:160])
+            with VJ_LOCK:
+                VJ["fast"], VJ["last"] = True, time.time() + 300   # ৫ মিনিট পরে আবার চেষ্টা
+        STOP.wait(10)
+
+
 # ───────────────────────────── Firestore listeners ─────────────────────────────
 def is_quota(e):
     t = str(e)
@@ -707,7 +813,8 @@ def start_listeners():
         for c in changes:
             if c.type.name != "REMOVED" and (c.document.to_dict() or {}).get("status") == "queued":
                 POOL.submit(safe(run_video_job), c.document.reference)
-    return [
+    extra = [db.collection("vipVideos").on_snapshot(on_videos)] if (GH_TOKEN and GH_REPO) else []
+    return extra + [
         db.collection("videoJobs").where("status", "==", "queued").on_snapshot(on_video_jobs),
         db.collection("withdrawals").order_by("ts", direction=firestore.Query.DESCENDING).limit(150).on_snapshot(on_wd),
         db.collection("pings").on_snapshot(on_pings),
@@ -795,7 +902,7 @@ if __name__ == "__main__":
     tg("deleteWebhook", {"drop_pending_updates": False})
     # অ্যাডমিন পেজকে জানানো: বট এখন পাইথনে চলছে, পেজ যেন নিজের বট না চালায়
     db.collection("private").document("bot").set({"pyMode": True}, merge=True)
-    for fn in (heartbeat_loop, leaderboard_loop, video_loop, likes_loop):
+    for fn in (heartbeat_loop, leaderboard_loop, video_loop, likes_loop, videos_json_loop):
         threading.Thread(target=fn, daemon=True).start()
     listeners = start_listeners()
     try:
