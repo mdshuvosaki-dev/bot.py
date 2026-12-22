@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
-tech_bot.py — Tech BD Income ফুল টেলিগ্রাম বট (২৪ ঘন্টা চলে, অ্যাডমিন পেজ বন্ধ থাকলেও)
-bot.py ও video_worker.py দুটোর জায়গায় শুধু এই একটা ফাইল চালান।
+tech_bot.py — Tech BD Income টেলিগ্রাম বট (২৪ ঘন্টা চলে, অ্যাডমিন পেজ বন্ধ থাকলেও)
 
 কী কী করে
   • Withdraw অনুরোধ এলে চ্যানেলে (Approve/Reject বাটন সহ) + ইউজারের ইনবক্সে মেসেজ
   • চ্যানেলের বাটন বা অ্যাডমিন প্যানেল থেকে Approve/Reject হলে ইউজারকে জানায়, চ্যানেলের মেসেজ আপডেট করে,
     Payment Proofs (payoutsFeed + proof চ্যানেল) তৈরি করে
-  • /start, রেফার বোনাস (লিংক দিয়ে নতুন কেউ এলে), Telegram লিংক যাচাই, মেসেজ/কল পিং
-  • লিডারবোর্ড অটো-আপডেট (প্রতি ১৫ মিনিটে)
-  • নতুন ভিডিওর নোটিফিকেশন (ছবি + টাইটেল + ২টি বাটন) সবার ইনবক্সে, আর ১২ ঘন্টা পর ডিলেট
+  • /start, রেফার বোনাস (লিংক দিয়ে নতুন কেউ এলে ইনবক্সে মেসেজ), Telegram লিংক যাচাই, মেসেজ/কল পিং
+  • লিডারবোর্ড অটো-আপডেট (প্রতি ৩ ঘন্টায়)
 
 চালানো:  pip install firebase-admin requests
-         python3 tech_bot.py          (serviceAccountKey.json এই ফাইলের পাশে থাকবে)
+         python3 bot.py     (Render এ Environment ভ্যারিয়েবল FIREBASE_SERVICE_ACCOUNT দিন)
 """
 import os, re, time, hmac, hashlib, socket, threading, json, traceback, base64, signal
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -24,8 +22,7 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 
 KEY_FILE = "serviceAccountKey.json"
-VERSION = "2.5"
-HOWTO_URL = "https://t.imem.me/mmjhbvj/16?inv=yzNCuOaeVLmp9QWj"  # "ভিডিও দেখার নিয়ম" বাটনের লিংক (Settings এ howtoUrl থাকলে সেটা)
+VERSION = "3.0"
 
 
 def load_credentials():
@@ -336,8 +333,6 @@ def on_message(m):
     st = settings()
     parts = text.split()
     payload = (parts[1] if len(parts) > 1 else "").strip()
-    if payload.startswith("video_"):
-        return send_video_card(chat["id"], payload[6:], st)
     if not existed and re.match(r"^[A-Za-z0-9]{10,40}$", payload) and float(st.get("refReward") or 0) > 0:
         try:
             ru = db.collection("users").document(payload).get()
@@ -476,130 +471,6 @@ def publish_leaderboard():
     log("🏆 Leaderboard: %d জন (%s)" % (len(rows), "কম-রিড sum()" if mode == "sum" else "স্ক্যান"))
 
 
-# ───────────────────────────── ভিডিও নোটিফিকেশন + অটো-ডিলেট ─────────────────────────────
-def video_recipients():
-    ids = set()
-    for d in db.collection("botUsers").stream():
-        if (d.to_dict() or {}).get("active") is not False:
-            ids.add(d.id)
-    for d in db.collection("tgLinks").stream():
-        t = (d.to_dict() or {}).get("tgId")
-        if t:
-            ids.add(str(t))
-    return sorted(ids)
-
-
-def video_markup(vid, st, howto=None):
-    """ভিডিও কার্ডের বাটন: ১) Watch Full Video (অ্যাপে ওই ভিডিও) ২) ভিডিও দেখার নিয়ম"""
-    app_url = str(st.get("appUrl") or "")
-    if app_url.startswith("https://"):
-        first = {"text": "🎥 Watch Full Video", "web_app": {"url": "%s%svideo=%s" % (app_url, "&" if "?" in app_url else "?", vid)}}
-    elif CFG["uname"]:
-        first = {"text": "🎥 Watch Full Video", "url": "https://t.me/%s?startapp=video_%s" % (CFG["uname"], vid)}
-    else:
-        first = None
-    link = howto or st.get("howtoUrl") or HOWTO_URL
-    return {"inline_keyboard": ([[first]] if first else []) + [[{"text": "💡 ভিডিও দেখার নিয়ম", "url": link}]]}
-
-
-def send_video_card(chat_id, raw_id, st):
-    """শেয়ার করা লিংক (t.me/বট?start=video_ID) খুললে ওই ভিডিওর কার্ড (ছবি + টাইটেল + বাটন) পাঠায়।"""
-    vid = re.sub(r"[^A-Za-z0-9_-]", "", raw_id)[:60]
-    doc = None
-    for cand in (vid, "-" + vid):
-        d = db.collection("vipVideos").document(cand).get()
-        if d.exists:
-            doc, vid = d.to_dict() or {}, cand
-            break
-    if not doc or doc.get("active") is False:
-        return tg_try("sendMessage", dict({"chat_id": chat_id, "text": "😔 ভিডিওটি আর পাওয়া যাচ্ছে না। অ্যাপ খুলে অন্য ভিডিও দেখুন।"}, **app_kb(st)))
-    name, markup = str(doc.get("name") or "Video"), video_markup(vid.lstrip("-"), st)
-    ok, res = tg("sendPhoto", {"chat_id": chat_id, "photo": doc.get("image_url", ""), "caption": "<b>%s</b>" % esc(name),
-                               "parse_mode": "HTML", "reply_markup": markup})
-    if not ok:
-        tg_try("sendMessage", {"chat_id": chat_id, "text": "🎬 " + name, "reply_markup": markup})
-
-
-def process_video_job(snap):
-    ref, job = snap.reference, snap.to_dict() or {}
-    st, vid, name = settings(), job.get("vid", ""), job.get("name", "")
-    markup, caption = video_markup(vid, st, job.get("howto")), "<b>%s</b>" % esc(name)
-    ids = video_recipients()
-    ref.update({"status": "sending", "total": len(ids), "sent": 0, "failed": 0})
-    delete_at = now_ms() + int(float(job.get("ttlHours") or 12) * 3600 * 1000)
-    sent = failed = 0
-    items = []
-    for n, uid in enumerate(ids, 1):
-        ok, res = tg("sendPhoto", {"chat_id": uid, "photo": job.get("image_url", ""), "caption": caption, "parse_mode": "HTML", "reply_markup": markup})
-        if not ok and res.get("error_code") not in (403, 429):
-            ok, res = tg("sendMessage", {"chat_id": uid, "text": "🎬 " + name, "reply_markup": markup})
-        if ok:
-            sent += 1
-            items.append("%s:%s" % (uid, res["message_id"]))
-        else:
-            failed += 1
-            if res.get("error_code") == 403:
-                db.collection("botUsers").document(uid).set({"active": False}, merge=True)
-        if n % 25 == 0:
-            ref.update({"sent": sent, "failed": failed})
-        time.sleep(0.05)
-    for i in range(0, len(items), 400):
-        db.collection("botMsgs").add({"deleteAt": delete_at, "videoId": vid, "items": items[i:i + 400]})
-    ref.update({"status": "done", "sent": sent, "failed": failed, "total": len(ids)})
-    db.collection("broadcasts").add({"text": "🎬 " + name, "target": "all", "kind": "video", "sent": sent, "failed": failed,
-                                     "by": "python-bot", "ts": firestore.SERVER_TIMESTAMP})
-    log("🎬 '%s' → পাঠানো %d, ব্যর্থ %d" % (name, sent, failed))
-
-
-def run_video_job(ref):
-    @firestore.transactional
-    def take(tx):
-        d = ref.get(transaction=tx)
-        if not d.exists or (d.to_dict() or {}).get("status") != "queued":
-            return False
-        tx.update(ref, {"status": "sending"})
-        return True
-    if take(db.transaction()):
-        process_video_job(ref.get())
-
-
-def claim_video_job():
-    for s in db.collection("videoJobs").where("status", "==", "queued").limit(5).stream():
-        @firestore.transactional
-        def take(tx, r):
-            if (r.get(transaction=tx).to_dict() or {}).get("status") != "queued":
-                return False
-            tx.update(r, {"status": "sending"})
-            return True
-        if take(db.transaction(), s.reference):
-            return s
-    return None
-
-
-def sweep_deletes():
-    for d in db.collection("botMsgs").where("deleteAt", "<=", now_ms()).limit(20).stream():
-        done = 0
-        for it in (d.to_dict().get("items") or []):
-            chat, mid = it.split(":")
-            done += 1 if tg("deleteMessage", {"chat_id": chat, "message_id": int(mid)})[0] else 0
-            time.sleep(0.04)
-        d.reference.delete()
-        log("🧹 %d টি মেসেজ ডিলেট হয়েছে" % done)
-
-
-def video_loop():
-    """ডিলেট-সুইপ ১০ মিনিটে একবার (খালি কোয়েরির খরচ ১ রিড)। ভিডিও কাজ এখন লিসেনারে — পোলিং নেই।"""
-    while not STOP.is_set():
-        try:
-            sweep_deletes()
-        except Exception as e:
-            if is_quota(e):
-                quota_pause("sweep", e)
-                continue
-            log("sweep ত্রুটি:", str(e)[:120])
-        STOP.wait(600)
-
-
 # ───────────────────────────── heartbeat / লিডারবোর্ড লুপ ─────────────────────────────
 def heartbeat_loop():
     host = socket.gethostname()
@@ -633,144 +504,8 @@ def leaderboard_loop():
         STOP.wait(max(wait, 60))
 
 
-LIKES_EVERY = 900  # সেকেন্ড (লাইক-সংখ্যা বদলালে তবেই নতুন করে গোনে)
-LIKES_ON = False     # অ্যাপে লাইক বন্ধ থাকলে False (রিড বাঁচে)। লাইক আবার চালু করলে True করুন
 
 
-def publish_like_counts(last_total):
-    """ভিডিওর লাইক সংখ্যা এক ডকুমেন্টে (settings/vipLikes) — অ্যাপ পুরো লাইক-কালেকশন না পড়ে এটাই পড়ে।"""
-    total = db.collection("vipVideoLikes").count().get()[0][0].value  # খুব সস্তা
-    if total == last_total:
-        return total
-    counts = {}
-    for v in db.collection("vipVideos").stream():
-        n = db.collection("vipVideoLikes").where("videoId", "==", v.id).count().get()[0][0].value
-        if n:
-            counts[v.id] = n
-    db.collection("settings").document("vipLikes").set({"counts": counts, "total": total, "ts": firestore.SERVER_TIMESTAMP})
-    log("❤️ ভিডিও লাইক কাউন্ট আপডেট: %d টি ভিডিও, মোট %d লাইক" % (len(counts), total))
-    return total
-
-
-def likes_loop():
-    if not LIKES_ON:
-        return
-    last = None
-    while not STOP.is_set():
-        try:
-            last = publish_like_counts(last)
-        except Exception as e:
-            if is_quota(e):
-                quota_pause("likes", e)
-                continue
-            log("likes ত্রুটি:", str(e)[:120])
-        STOP.wait(LIKES_EVERY)
-
-
-# ───────────────────────────── ভিডিও তালিকা → GitHub Pages এর videos.json ─────────────────────────────
-GH_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
-GH_REPO = os.environ.get("GITHUB_REPO", "").strip()          # যেমন: myname/myapp  (যেখানে index.html আছে)
-GH_BRANCH = os.environ.get("GITHUB_BRANCH", "main").strip()
-GH_DIR = os.environ.get("GITHUB_DIR", "").strip().strip("/")  # index.html যে ফোল্ডারে (রুটে হলে খালি)
-GH_FILE = (GH_DIR + "/" if GH_DIR else "") + "videos.json"
-VJ = {"data": {}, "sig": {}, "fast": False, "slow": False, "last": 0.0, "ready": False}
-VJ_LOCK = threading.Lock()
-VJ_FAST_GAP = 120    # নতুন/বদলানো ভিডিও: সর্বোচ্চ ২ মিনিটে একবার কমিট (GitHub Pages এর বিল্ড সীমার জন্য)
-VJ_SLOW_GAP = 1800   # শুধু view_count বদলালে: ৩০ মিনিটে একবার
-
-
-def vj_clean(v):
-    out = {}
-    for k, x in v.items():
-        if k == "download_link":   # লিংক প্রকাশ্য ফাইলে যাবে না; অ্যাপ ভিডিও খোলার সময় আলাদা এনে নেয়
-            continue
-        out[k] = ts_ms(x) if hasattr(x, "timestamp") else x
-    return out
-
-
-def vj_payload():
-    with VJ_LOCK:
-        items = [dict(vj_clean(d), id=i) for i, d in VJ["data"].items() if d.get("active") is not False]
-    items.sort(key=lambda x: -(ts_ms(x.get("ts")) or 0))
-    return json.dumps({"v": items}, ensure_ascii=False, separators=(",", ":"), default=str, sort_keys=True), len(items)
-
-
-def gh_headers():
-    return {"Authorization": "Bearer " + GH_TOKEN, "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-
-
-def vj_push(text, n):
-    url = "https://api.github.com/repos/%s/contents/%s" % (GH_REPO, GH_FILE)
-    for attempt in range(2):
-        sha, existing = None, None
-        r = requests.get(url, headers=gh_headers(), params={"ref": GH_BRANCH}, timeout=30)
-        if r.status_code == 200:
-            j = r.json()
-            sha = j.get("sha")
-            try:
-                existing = base64.b64decode(j.get("content", "")).decode("utf-8")
-            except Exception:
-                existing = None
-        elif r.status_code != 404:
-            raise RuntimeError("GitHub GET %s: %s" % (r.status_code, r.text[:150]))
-        if existing == text:
-            return False  # কোনো বদল নেই — অকারণে কমিট করে না
-        body = {"message": "videos.json update (%d videos)" % n, "branch": GH_BRANCH,
-                "content": base64.b64encode(text.encode("utf-8")).decode()}
-        if sha:
-            body["sha"] = sha
-        r = requests.put(url, headers=gh_headers(), json=body, timeout=60)
-        if r.status_code in (200, 201):
-            return True
-        if r.status_code in (409, 422) and attempt == 0:
-            continue
-        raise RuntimeError("GitHub PUT %s: %s" % (r.status_code, r.text[:200]))
-    return False
-
-
-def on_videos(_s, changes, _t):
-    with VJ_LOCK:
-        for c in changes:
-            i = c.document.id
-            if c.type.name == "REMOVED":
-                VJ["data"].pop(i, None)
-                VJ["sig"].pop(i, None)
-                VJ["fast"] = True
-                continue
-            d = c.document.to_dict() or {}
-            sig = json.dumps({k: (ts_ms(x) if hasattr(x, "timestamp") else x) for k, x in d.items() if k != "view_count"},
-                             sort_keys=True, default=str)
-            if VJ["sig"].get(i) != sig:
-                VJ["fast"] = True
-            elif VJ["data"].get(i, {}).get("view_count") != d.get("view_count"):
-                VJ["slow"] = True
-            VJ["data"][i], VJ["sig"][i] = d, sig
-        if not VJ["ready"]:
-            VJ["ready"], VJ["fast"] = True, True   # শুরুতে একবার মিলিয়ে নেয়
-
-
-def videos_json_loop():
-    if not (GH_TOKEN and GH_REPO):
-        log("ℹ GITHUB_TOKEN / GITHUB_REPO দেওয়া নেই — ভিডিও তালিকা Firestore থেকেই যাবে (খরচ বেশি)")
-        return
-    log("📦 videos.json → GitHub:", GH_REPO, "/", GH_FILE, "(%s)" % GH_BRANCH)
-    while not STOP.is_set():
-        try:
-            with VJ_LOCK:
-                now = time.time()
-                go = VJ["ready"] and ((VJ["fast"] and now - VJ["last"] >= VJ_FAST_GAP) or (VJ["slow"] and now - VJ["last"] >= VJ_SLOW_GAP))
-                if go:
-                    VJ["fast"] = VJ["slow"] = False
-                    VJ["last"] = now
-            if go:
-                text, n = vj_payload()
-                if vj_push(text, n):
-                    log("📦 videos.json আপডেট হয়েছে (%d টি ভিডিও)" % n)
-        except Exception as e:
-            log("⚠ videos.json ত্রুটি:", str(e)[:160])
-            with VJ_LOCK:
-                VJ["fast"], VJ["last"] = True, time.time() + 300   # ৫ মিনিট পরে আবার চেষ্টা
-        STOP.wait(10)
 
 
 # ───────────────────────────── Firestore listeners ─────────────────────────────
@@ -809,13 +544,8 @@ def start_listeners():
         for c in changes:
             if c.type.name != "REMOVED":
                 POOL.submit(safe(handle_link_req), c.document)
-    def on_video_jobs(_s, changes, _t):
-        for c in changes:
-            if c.type.name != "REMOVED" and (c.document.to_dict() or {}).get("status") == "queued":
-                POOL.submit(safe(run_video_job), c.document.reference)
-    extra = [db.collection("vipVideos").on_snapshot(on_videos)] if (GH_TOKEN and GH_REPO) else []
-    return extra + [
-        db.collection("videoJobs").where("status", "==", "queued").on_snapshot(on_video_jobs),
+
+    return [
         db.collection("withdrawals").order_by("ts", direction=firestore.Query.DESCENDING).limit(150).on_snapshot(on_wd),
         db.collection("pings").on_snapshot(on_pings),
         db.collection("tgReq").on_snapshot(on_link),
@@ -902,7 +632,7 @@ if __name__ == "__main__":
     tg("deleteWebhook", {"drop_pending_updates": False})
     # অ্যাডমিন পেজকে জানানো: বট এখন পাইথনে চলছে, পেজ যেন নিজের বট না চালায়
     db.collection("private").document("bot").set({"pyMode": True}, merge=True)
-    for fn in (heartbeat_loop, leaderboard_loop, video_loop, likes_loop, videos_json_loop):
+    for fn in (heartbeat_loop, leaderboard_loop):
         threading.Thread(target=fn, daemon=True).start()
     listeners = start_listeners()
     try:
